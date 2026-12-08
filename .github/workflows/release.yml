@@ -20,12 +20,17 @@ jobs:
           VERSION=$(cargo run --release -- version --target Cargo.toml --target package.json | tail -1)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: versioned-files
-          path: |
-            Cargo.toml
-            package.json
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          # A failed earlier run leaves an unpublished draft for the same version.
+          if [ "$(gh release view "v${VERSION}" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "v${VERSION}" --yes
+          fi
+          gh release create "v${VERSION}" bin/install.sh \
+            --draft --target "$GITHUB_SHA" --title "v${VERSION}" --generate-notes
 
   build:
     needs: version
@@ -52,9 +57,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: versioned-files
+      - name: Set version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          perl -i.bak -pe 'if (!$done && /^version = /) { s/"[^"]*"/"$ENV{VERSION}"/; $done = 1 }' Cargo.toml
+          rm Cargo.toml.bak
+          grep -q "^version = \"${VERSION}\"$" Cargo.toml
+          npm pkg set version="${VERSION}"
 
       - name: Install cross-compilation tools
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -93,34 +104,29 @@ jobs:
           esac
           ./packaging/build-deb.sh "target/${{ matrix.target }}/release/oneup" "${{ needs.version.outputs.version }}" "$arch" .
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: |
-            ${{ matrix.name }}.*
-            oneup_*.deb
+      - name: Upload to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          gh release upload "v${{ needs.version.outputs.version }}" ${{ matrix.name }}.* oneup_*.deb --clobber
 
   github-release:
     needs: [version, build]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Create release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.version.outputs.version }}
-          files: |
-            artifacts/**/*.tar.gz
-            artifacts/**/*.zip
-            artifacts/**/*.deb
-            bin/install.sh
-          generate_release_notes: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=${{ needs.version.outputs.version }}
+          assets=$(gh release view "v${VERSION}" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          printf '%s\n' "$assets"
+          test "$(printf '%s\n' "$assets" | grep -c '\.tar\.gz$')" -eq 4
+          test "$(printf '%s\n' "$assets" | grep -c '\.zip$')" -eq 1
+          test "$(printf '%s\n' "$assets" | grep -c '\.deb$')" -eq 2
+          gh release edit "v${VERSION}" -R "$GITHUB_REPOSITORY" --draft=false --latest
 
   publish-crates:
     needs: [version, github-release]
@@ -128,9 +134,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: versioned-files
+      - name: Set version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          perl -i.bak -pe 'if (!$done && /^version = /) { s/"[^"]*"/"$ENV{VERSION}"/; $done = 1 }' Cargo.toml
+          rm Cargo.toml.bak
+          grep -q "^version = \"${VERSION}\"$" Cargo.toml
+          npm pkg set version="${VERSION}"
 
       - name: Publish to crates.io
         run: cargo publish --allow-dirty
@@ -152,9 +164,7 @@ jobs:
           node-version: "lts/*"
           registry-url: https://registry.npmjs.org
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: versioned-files
+      - run: npm pkg set version=${{ needs.version.outputs.version }}
 
       - name: Publish to npm
         run: npm publish
@@ -165,20 +175,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
+      - name: Download release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v${{ needs.version.outputs.version }}" \
+            --pattern '*.tar.gz' --pattern '*.deb' --dir artifacts
 
       - name: Update Homebrew and APT indexes
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           VERSION=${{ needs.version.outputs.version }}
-          SHA_DARWIN_ARM64=$(shasum -a 256 artifacts/oneup-aarch64-apple-darwin/*.tar.gz | cut -d' ' -f1)
-          SHA_DARWIN_X64=$(shasum -a 256 artifacts/oneup-x86_64-apple-darwin/*.tar.gz | cut -d' ' -f1)
-          SHA_LINUX_ARM64=$(shasum -a 256 artifacts/oneup-aarch64-unknown-linux-gnu/*.tar.gz | cut -d' ' -f1)
-          SHA_LINUX_X64=$(shasum -a 256 artifacts/oneup-x86_64-unknown-linux-gnu/*.tar.gz | cut -d' ' -f1)
+          SHA_DARWIN_ARM64=$(shasum -a 256 artifacts/oneup-aarch64-apple-darwin.tar.gz | cut -d' ' -f1)
+          SHA_DARWIN_X64=$(shasum -a 256 artifacts/oneup-x86_64-apple-darwin.tar.gz | cut -d' ' -f1)
+          SHA_LINUX_ARM64=$(shasum -a 256 artifacts/oneup-aarch64-unknown-linux-gnu.tar.gz | cut -d' ' -f1)
+          SHA_LINUX_X64=$(shasum -a 256 artifacts/oneup-x86_64-unknown-linux-gnu.tar.gz | cut -d' ' -f1)
 
           git clone https://x-access-token:${GH_TOKEN}@github.com/circlesac/homebrew-tap.git
           cd homebrew-tap
